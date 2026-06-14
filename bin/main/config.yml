@@ -1,0 +1,39 @@
+# ============================================================================
+#  EuryalusPex — permissions engine configuration
+# ----------------------------------------------------------------------------
+#  Data lives in MySQL / MariaDB. Fill in the connection details below; the
+#  plugin creates its own tables on first start. If it cannot connect it logs a
+#  clear error and keeps serving whatever it last cached (it never silently
+#  drops a player's permissions).
+# ============================================================================
+
+storage:
+  host: localhost
+  port: 3306
+  database: euryalus
+  username: euryalus
+  password: "changeme"
+  # Extra JDBC parameters appended to the connection URL.
+  properties: "useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8"
+  # Table name prefix, so EuryalusPex can share a database with other plugins.
+  table-prefix: "pex_"
+  pool:
+    maximum-pool-size: 10
+    minimum-idle: 10
+    connection-timeout-ms: 5000
+    max-lifetime-ms: 1800000
+
+# The group every player implicitly inherits. Created automatically if missing.
+default-group: default
+
+options:
+  # Push resolved permissions onto Bukkit so vanilla hasPermission() and every
+  # other plugin (combat, mcMMO, …) sees them. Leave on unless another
+  # permissions plugin is authoritative.
+  apply-attachments: true
+  # When an effective set contains '*' or 'some.node.*', expand it against every
+  # permission registered on the server so the wildcard actually grants them.
+  expand-wildcards: true
+  # Debounce: recalculate a player this many ticks after a relevant edit.
+  # 0 = immediately. Avoids thrashing when several edits land at once.
+  recalculate-delay-ticks: 1

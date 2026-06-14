@@ -1,0 +1,9 @@
+name: EuryalusPex
+version: '${version}'
+main: gg.euryalus.pex.EuryalusPex
+api-version: '${apiVersion}'
+description: A Euryalus-native permissions engine — groups, multi-parent inheritance, weighted meta, per-world contexts, temporary nodes and a MySQL backend. Built on the Euryalus core.
+author: Euryalus
+# EuryalusPex depends only on the core: the connection pool and the JDBC driver both
+# live in Euryalus, so there is no `libraries:` block here.
+depend: [Euryalus]
