@@ -2,6 +2,7 @@ package gg.euryalus.pex.storage;
 
 import gg.euryalus.pex.model.Group;
 import gg.euryalus.pex.model.Node;
+import gg.euryalus.pex.model.TempGrant;
 import gg.euryalus.pex.model.User;
 import gg.euryalus.storage.ConnectionPool;
 import org.jetbrains.annotations.NotNull;
@@ -68,7 +69,19 @@ public final class SqlStorage implements PexStorage {
                         + "username VARCHAR(16) NULL,"
                         + "primary_group VARCHAR(64) NULL,"
                         + "prefix VARCHAR(255) NULL,"
-                        + "suffix VARCHAR(255) NULL)",
+                        + "suffix VARCHAR(255) NULL,"
+                        // Temp-grant (F3) columns. tg_rank NULL means "no active grant"; tg_expiry 0
+                        // means a permanent (but still revocable) grant. The suspended baseline lives
+                        // in user_temp_grant_restore so it can be an ordered, multi-row list — written
+                        // in the SAME transaction as the row below, so the grant persists atomically.
+                        + "tg_rank VARCHAR(64) NULL,"
+                        + "tg_expiry BIGINT NOT NULL DEFAULT 0,"
+                        + "tg_granted_by CHAR(36) NULL)",
+                "CREATE TABLE IF NOT EXISTS " + table("user_temp_grant_restore") + " ("
+                        + "uuid CHAR(36) NOT NULL,"
+                        + "seq INT NOT NULL,"
+                        + "group_name VARCHAR(64) NOT NULL,"
+                        + "PRIMARY KEY (uuid, seq))",
                 "CREATE TABLE IF NOT EXISTS " + table("user_groups") + " ("
                         + "uuid CHAR(36) NOT NULL,"
                         + "group_name VARCHAR(64) NOT NULL,"
@@ -84,6 +97,35 @@ public final class SqlStorage implements PexStorage {
         try (Connection c = this.pool.getConnection(); Statement s = c.createStatement()) {
             for (String sql : ddl) {
                 s.executeUpdate(sql);
+            }
+        }
+        migrateTempGrantColumns();
+    }
+
+    /**
+     * Adds the F3 temp-grant columns to a pre-existing {@code users} table. {@code CREATE TABLE IF
+     * NOT EXISTS} never alters an existing table, so a server that was created before F3 would lack
+     * these columns; this brings it up to date idempotently. MariaDB and MySQL 8 both support
+     * {@code ADD COLUMN IF NOT EXISTS}; should a backend reject it (older MySQL), we swallow the
+     * duplicate-column error so a re-run is a no-op rather than a boot failure.
+     */
+    private void migrateTempGrantColumns() throws SQLException {
+        String[] alters = {
+                "ALTER TABLE " + table("users") + " ADD COLUMN IF NOT EXISTS tg_rank VARCHAR(64) NULL",
+                "ALTER TABLE " + table("users") + " ADD COLUMN IF NOT EXISTS tg_expiry BIGINT NOT NULL DEFAULT 0",
+                "ALTER TABLE " + table("users") + " ADD COLUMN IF NOT EXISTS tg_granted_by CHAR(36) NULL",
+        };
+        try (Connection c = this.pool.getConnection(); Statement s = c.createStatement()) {
+            for (String sql : alters) {
+                try {
+                    s.executeUpdate(sql);
+                } catch (SQLException e) {
+                    // 1060 = duplicate column (column already present on a backend without IF NOT
+                    // EXISTS support). Anything else is a real problem and re-thrown.
+                    if (e.getErrorCode() != 1060) {
+                        throw e;
+                    }
+                }
             }
         }
     }
@@ -134,6 +176,9 @@ public final class SqlStorage implements PexStorage {
         User user = new User(uuid);
         String id = uuid.toString();
         try (Connection c = this.pool.getConnection()) {
+            String tgRank = null;
+            long tgExpiry = 0L;
+            String tgGrantedBy = null;
             try (PreparedStatement ps = c.prepareStatement("SELECT * FROM " + table("users") + " WHERE uuid = ?")) {
                 ps.setString(1, id);
                 try (ResultSet rs = ps.executeQuery()) {
@@ -142,6 +187,9 @@ public final class SqlStorage implements PexStorage {
                         user.primaryGroup(rs.getString("primary_group"));
                         user.prefix(rs.getString("prefix"));
                         user.suffix(rs.getString("suffix"));
+                        tgRank = rs.getString("tg_rank");
+                        tgExpiry = rs.getLong("tg_expiry");
+                        tgGrantedBy = rs.getString("tg_granted_by");
                     }
                 }
             }
@@ -162,6 +210,30 @@ public final class SqlStorage implements PexStorage {
                         user.nodes().add(readNode(rs));
                     }
                 }
+            }
+            // Reconstruct the temp grant LAST, from the users-row columns + the ordered restore list,
+            // so it stays separate from the user's `parents` (which is the active membership, i.e.
+            // [tg_rank] while a grant is live). The manager unwinds an expired grant on load.
+            if (tgRank != null && !tgRank.isBlank()) {
+                List<String> restore = new ArrayList<>();
+                try (PreparedStatement ps = c.prepareStatement("SELECT group_name FROM "
+                        + table("user_temp_grant_restore") + " WHERE uuid = ? ORDER BY seq")) {
+                    ps.setString(1, id);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            restore.add(rs.getString("group_name"));
+                        }
+                    }
+                }
+                UUID grantedBy = null;
+                if (tgGrantedBy != null && !tgGrantedBy.isBlank()) {
+                    try {
+                        grantedBy = UUID.fromString(tgGrantedBy);
+                    } catch (IllegalArgumentException ignored) {
+                        // Drop an unreadable audit UUID; keep the grant itself.
+                    }
+                }
+                user.tempGrant(new TempGrant(tgRank, tgExpiry, restore, grantedBy));
             }
         }
         return user;
@@ -224,20 +296,35 @@ public final class SqlStorage implements PexStorage {
         try (Connection c = this.pool.getConnection()) {
             c.setAutoCommit(false);
             try {
+                TempGrant grant = user.tempGrant();
                 try (PreparedStatement ps = c.prepareStatement(
                         "INSERT INTO " + table("users")
-                                + " (uuid, username, primary_group, prefix, suffix) VALUES (?,?,?,?,?)"
+                                + " (uuid, username, primary_group, prefix, suffix, tg_rank, tg_expiry, tg_granted_by)"
+                                + " VALUES (?,?,?,?,?,?,?,?)"
                                 + " ON DUPLICATE KEY UPDATE username=VALUES(username), primary_group=VALUES(primary_group),"
-                                + " prefix=VALUES(prefix), suffix=VALUES(suffix)")) {
+                                + " prefix=VALUES(prefix), suffix=VALUES(suffix),"
+                                + " tg_rank=VALUES(tg_rank), tg_expiry=VALUES(tg_expiry), tg_granted_by=VALUES(tg_granted_by)")) {
                     ps.setString(1, id);
                     ps.setString(2, user.username());
                     ps.setString(3, user.primaryGroup());
                     ps.setString(4, user.prefix());
                     ps.setString(5, user.suffix());
+                    if (grant != null) {
+                        ps.setString(6, grant.rank());
+                        ps.setLong(7, grant.expiry());
+                        ps.setString(8, grant.grantedBy() == null ? null : grant.grantedBy().toString());
+                    } else {
+                        ps.setNull(6, java.sql.Types.VARCHAR);
+                        ps.setLong(7, 0L);
+                        ps.setNull(8, java.sql.Types.CHAR);
+                    }
                     ps.executeUpdate();
                 }
                 replaceParents(c, table("user_groups"), "uuid", id, user.parents());
                 replacePermissions(c, table("user_permissions"), id, user.nodes());
+                replaceTempGrantRestore(c, id, grant);
+                // All of the above (users row + groups + perms + restore list) commit together: a
+                // crash mid-grant rolls back to the prior consistent state, never a torn grant.
                 c.commit();
             } catch (SQLException e) {
                 c.rollback();
@@ -269,6 +356,29 @@ public final class SqlStorage implements PexStorage {
             for (String parent : parents) {
                 ps.setString(1, key);
                 ps.setString(2, parent);
+                ps.addBatch();
+            }
+            ps.executeBatch();
+        }
+    }
+
+    /**
+     * Rewrites the ordered restore-baseline rows for a user inside the caller's transaction. When
+     * {@code grant} is {@code null} (no active grant) the rows are simply deleted, so a restored
+     * user keeps no stale baseline.
+     */
+    private void replaceTempGrantRestore(Connection c, String uuid, TempGrant grant) throws SQLException {
+        execUpdate(c, "DELETE FROM " + table("user_temp_grant_restore") + " WHERE uuid = ?", uuid);
+        if (grant == null || grant.restore().isEmpty()) {
+            return;
+        }
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO "
+                + table("user_temp_grant_restore") + " (uuid, seq, group_name) VALUES (?,?,?)")) {
+            int seq = 0;
+            for (String group : grant.restore()) {
+                ps.setString(1, uuid);
+                ps.setInt(2, seq++);
+                ps.setString(3, group);
                 ps.addBatch();
             }
             ps.executeBatch();

@@ -3,15 +3,24 @@ package gg.euryalus.pex;
 import gg.euryalus.config.ConfigFile;
 import gg.euryalus.pex.api.PermissionService;
 import gg.euryalus.pex.api.PexPermissionService;
+import gg.euryalus.pex.command.GrantCommand;
 import gg.euryalus.pex.command.PexCommands;
+import gg.euryalus.pex.display.ChatFormatter;
+import gg.euryalus.pex.display.DisplayNames;
+import gg.euryalus.pex.display.TabListUpdater;
 import gg.euryalus.pex.permission.AttachmentService;
+import gg.euryalus.pex.permission.GrantExpiryService;
 import gg.euryalus.pex.permission.PermissionManager;
+import gg.euryalus.pex.seed.DefaultRankLadder;
 import gg.euryalus.pex.storage.MemoryStorage;
 import gg.euryalus.pex.storage.PexStorage;
 import gg.euryalus.pex.storage.SqlStorage;
 import gg.euryalus.pex.storage.StorageCredentials;
+import gg.euryalus.pex.storage.YamlStorage;
 import gg.euryalus.plugin.EuryalusPlugin;
 import org.jetbrains.annotations.NotNull;
+
+import java.util.Locale;
 
 /**
  * EuryalusPex — a Euryalus-native permissions engine: groups with multi-parent inheritance,
@@ -37,6 +46,9 @@ public final class EuryalusPex extends EuryalusPlugin {
 
         this.manager = new PermissionManager(this, openStorage(), defaultGroup);
         loadGroupsSafely();
+        // F2 — seed the default staff rank ladder. Runs after loadGroups()/ensureDefaultGroup();
+        // non-destructive and idempotent, so it is safe on every enable.
+        DefaultRankLadder.seed(this.manager, getSLF4JLogger());
 
         AttachmentService attachments = new AttachmentService(this.manager,
                 this.config.getBoolean("options.apply-attachments", true),
@@ -45,8 +57,33 @@ public final class EuryalusPex extends EuryalusPlugin {
         this.manager.recalculator(attachments);
         modules().register(attachments);
 
+        // F3 — the live half of the temp-grant expiry guarantee. As a module it sweeps online players
+        // and unwinds any grant whose expiry has passed, so an expired rank loses its privilege
+        // promptly WITHOUT a relog (the on-load half in PermissionManager covers grants that lapse
+        // while the server is down). Without this, privilege would outlive its authorization until the
+        // next user load — a hole we treat with the same severity as a dupe.
+        modules().register(new GrantExpiryService(this.manager,
+                this.config.getInt("options.grant-sweep-interval-ticks", 20)));
+
         services().register(PermissionService.class, new PexPermissionService(this.manager));
         PexCommands.register(this);
+        GrantCommand.register(this); // F3 — the /grant rank-grant GUI entry point
+
+        // F5/F6 — chat and tab-list formatting, both driven by the F2 rank data (prefix/suffix).
+        // One shared DisplayNames builds the component so chat and tab never drift.
+        boolean formatChat = this.config.getBoolean("options.format-chat", true);
+        boolean formatTab = this.config.getBoolean("options.format-tab", true);
+        if (formatChat || formatTab) {
+            DisplayNames displayNames = new DisplayNames(this.manager);
+            if (formatChat) {
+                new ChatFormatter(displayNames).register(this);
+            }
+            if (formatTab) {
+                // The tab updater rides AttachmentService's post-apply seam (fires on join and on
+                // every rank change, on the player's region thread — no polling).
+                new TabListUpdater(displayNames).register(attachments);
+            }
+        }
 
         getSLF4JLogger().info("EuryalusPex enabled — storage: {}.", this.storageDescription);
     }
@@ -59,10 +96,37 @@ public final class EuryalusPex extends EuryalusPlugin {
     }
 
     /**
-     * Opens the configured backend, falling back to an in-memory store (with a loud, actionable
-     * log line) if the database can't be reached. Also records {@link #storageDescription()}.
+     * Opens the backend named by {@code storage.type} (default {@code yaml} — file-first, like
+     * PermissionsEx; SQL is opt-in). Either backend falls back to an in-memory store, with a loud,
+     * actionable log line, if it can't be initialised, so the server still boots. Also records
+     * {@link #storageDescription()}.
      */
     private PexStorage openStorage() {
+        String type = this.config.getString("storage.type", "yaml").toLowerCase(Locale.ROOT);
+        return switch (type) {
+            case "mysql", "mariadb", "sql" -> openSql();
+            default -> openYaml();
+        };
+    }
+
+    private PexStorage openYaml() {
+        YamlStorage yaml = new YamlStorage(getDataFolder());
+        try {
+            yaml.init();
+            this.storageDescription = "YAML files (" + getDataFolder().getName() + "/groups, /users)";
+            getSLF4JLogger().info("Using {}.", this.storageDescription);
+            return yaml;
+        } catch (Exception e) {
+            yaml.close();
+            this.storageDescription = "in-memory fallback (file storage unavailable)";
+            getSLF4JLogger().error("Could not initialise file storage under {} — EuryalusPex is "
+                            + "running in-memory only, so changes will NOT persist. Cause: {}",
+                    getDataFolder(), e.getMessage());
+            return new MemoryStorage();
+        }
+    }
+
+    private PexStorage openSql() {
         StorageCredentials credentials = StorageCredentials.from(this.config);
         SqlStorage sql = new SqlStorage(credentials);
         try {

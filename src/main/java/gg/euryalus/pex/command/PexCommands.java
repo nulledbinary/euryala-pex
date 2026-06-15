@@ -3,15 +3,18 @@ package gg.euryalus.pex.command;
 import gg.euryalus.command.CommandContext;
 import gg.euryalus.command.CommandSpec;
 import gg.euryalus.pex.EuryalusPex;
+import gg.euryalus.pex.importer.PexImporter;
 import gg.euryalus.pex.model.Group;
 import gg.euryalus.pex.model.Node;
 import gg.euryalus.pex.model.User;
 import gg.euryalus.pex.permission.PermissionManager;
+import gg.euryalus.scheduler.Schedulers;
 import gg.euryalus.text.Text;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.entity.Player;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -69,6 +72,11 @@ public final class PexCommands {
                         .permission(PERMISSION)
                         .handler(c -> info(plugin, c))
                         .build())
+                .subcommand(CommandSpec.create("import")
+                        .description("Import a PermissionsEx permissions.yml: /pex import [file]")
+                        .permission(PERMISSION)
+                        .handler(c -> importPex(plugin, c))
+                        .build())
                 .build());
     }
 
@@ -80,7 +88,63 @@ public final class PexCommands {
         c.reply(" <yellow>/pex user <gray><player> <info|group|permission|prefix|suffix>");
         c.reply(" <yellow>/pex listgroups <dark_gray>— list groups");
         c.reply(" <yellow>/pex info <dark_gray>— storage status");
+        c.reply(" <yellow>/pex import <gray>[file] <dark_gray>— import a PEX permissions.yml");
         c.reply(" <yellow>/pex reload <dark_gray>— reload config & data");
+    }
+
+    // ---- /pex import ------------------------------------------------------------
+
+    private static void importPex(EuryalusPex plugin, CommandContext c) {
+        File source = resolveImportFile(plugin, c.args().length > 0 ? c.joinArgs(0) : null);
+        if (source == null) {
+            c.reply("<red>No PEX file found. Drop a <white>permissions.yml<red> in the EuryalusPex "
+                    + "folder (or beside it in <white>plugins/PermissionsEx/<red>), or pass a path: "
+                    + "<white>/pex import <file>");
+            return;
+        }
+        c.reply("<yellow>Importing from <white><f><yellow>…", Text.placeholder("f", source.getPath()));
+        Schedulers.async().run(() -> {
+            try {
+                PexImporter.Result result = PexImporter.importFrom(source, plugin.manager().storage());
+                Schedulers.sync().run(() -> {
+                    plugin.reloadAll(); // re-read groups from storage and recalculate online players
+                    c.reply("<green>Imported <white><g><green> groups, <white><u><green> users "
+                                    + "(<white><n><green> nodes) from PEX.",
+                            Text.placeholder("g", result.groups()), Text.placeholder("u", result.users()),
+                            Text.placeholder("n", result.nodes()));
+                    for (String note : result.notes()) {
+                        c.reply(" <dark_gray>› <gray><note>", Text.placeholder("note", note));
+                    }
+                    if (!Bukkit.getOnlinePlayers().isEmpty()) {
+                        c.reply("<gray>Players already online should rejoin to pick up imported "
+                                + "user-specific permissions.");
+                    }
+                });
+            } catch (Exception e) {
+                Schedulers.sync().run(() -> c.reply("<red>Import failed: <white><e>",
+                        Text.placeholder("e", String.valueOf(e.getMessage()))));
+                plugin.getSLF4JLogger().error("PEX import from {} failed", source, e);
+            }
+        });
+    }
+
+    /**
+     * Resolves the file to import: an explicit path (absolute, or relative to the data folder) if
+     * given, else {@code permissions.yml} in the data folder, else PEX's own
+     * {@code plugins/PermissionsEx/permissions.yml} sibling folder. {@code null} if none exist.
+     */
+    private static File resolveImportFile(EuryalusPex plugin, String arg) {
+        File dataFolder = plugin.getDataFolder();
+        if (arg != null && !arg.isBlank()) {
+            File given = new File(arg);
+            return given.isAbsolute() ? given : new File(dataFolder, arg);
+        }
+        File local = new File(dataFolder, "permissions.yml");
+        if (local.isFile()) {
+            return local;
+        }
+        File sibling = new File(dataFolder.getParentFile(), "PermissionsEx/permissions.yml");
+        return sibling.isFile() ? sibling : null;
     }
 
     private static void info(EuryalusPex plugin, CommandContext c) {
@@ -260,6 +324,15 @@ public final class PexCommands {
                 }
                 String groupName = a[3];
                 m.editUser(target.uuid(), target.name(), u -> {
+                    // F3 edge: a manual group edit while a temp grant is active means the admin is
+                    // taking explicit control. Clear the grant (keeping the parents the admin is now
+                    // setting) rather than leaving a stale restore target that would later overwrite
+                    // this edit. Superseding is the safe, least-surprising behaviour.
+                    if (u.clearTempGrant()) {
+                        plugin.getSLF4JLogger().info(
+                                "Cleared active temp grant on {} due to manual '/pex user group {}' edit.",
+                                target.uuid(), sub);
+                    }
                     switch (sub) {
                         case "add" -> u.addParent(groupName);
                         case "remove" -> u.removeParent(groupName);
@@ -345,7 +418,7 @@ public final class PexCommands {
         }
     }
 
-    private static Target resolveTarget(String name) {
+    static Target resolveTarget(String name) {
         Player online = Bukkit.getPlayerExact(name);
         if (online != null) {
             return new Target(online.getUniqueId(), online.getName());
@@ -431,7 +504,7 @@ public final class PexCommands {
         return names;
     }
 
-    private static List<String> onlinePlayers() {
+    static List<String> onlinePlayers() {
         List<String> names = new ArrayList<>();
         for (Player p : Bukkit.getOnlinePlayers()) {
             names.add(p.getName());
@@ -440,6 +513,6 @@ public final class PexCommands {
     }
 
     /** A resolved permission target: a known UUID and the best-known name for messages. */
-    private record Target(UUID uuid, String name) {
+    record Target(UUID uuid, String name) {
     }
 }

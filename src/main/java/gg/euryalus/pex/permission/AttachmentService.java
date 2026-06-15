@@ -18,6 +18,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 
 /**
  * The Bukkit half of the engine: loads a user's data on join, pushes their resolved permissions
@@ -36,6 +38,15 @@ public final class AttachmentService extends AbstractModule implements Permissio
     private final int recalculateDelayTicks;
 
     private final Map<UUID, PermissionAttachment> attachments = new HashMap<>();
+
+    /**
+     * Post-apply hooks, invoked at the end of {@link #applyNow(Player)} — i.e. on the player's
+     * region thread, after their permissions have been recalculated. The display module (F6 tab
+     * list) registers here so the tab name refreshes on join and on every rank change, with no
+     * polling. Copy-on-write because registration happens on enable while invocation happens on
+     * region threads.
+     */
+    private final CopyOnWriteArrayList<Consumer<Player>> applyHooks = new CopyOnWriteArrayList<>();
 
     public AttachmentService(@NotNull PermissionManager manager, boolean applyAttachments,
                              boolean expandWildcards, int recalculateDelayTicks) {
@@ -56,7 +67,8 @@ public final class AttachmentService extends AbstractModule implements Permissio
         Events.subscribe(PlayerJoinEvent.class)
                 .handler(e -> {
                     Player player = e.getPlayer();
-                    this.manager.loadOnlineUser(player.getUniqueId(), player.getName(), user -> applyNow(player));
+                    this.manager.loadOnlineUser(player.getUniqueId(), player.getName(),
+                            user -> scheduleApply(player));
                 })
                 .bindWith(this);
 
@@ -70,14 +82,20 @@ public final class AttachmentService extends AbstractModule implements Permissio
 
         // After a /reload, players are already online and won't fire PlayerJoinEvent.
         for (Player player : Bukkit.getOnlinePlayers()) {
-            this.manager.loadOnlineUser(player.getUniqueId(), player.getName(), user -> applyNow(player));
+            this.manager.loadOnlineUser(player.getUniqueId(), player.getName(),
+                    user -> scheduleApply(player));
         }
     }
 
     @Override
     public void onDisable() {
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            removeAttachment(player);
+        // On Folia we can't touch players from the disable (global) thread; Bukkit removes a
+        // disabled plugin's attachments for us, so just drop our bookkeeping. On Paper we tidy up
+        // explicitly, preserving the original behaviour.
+        if (!Schedulers.isFolia()) {
+            for (Player player : Bukkit.getOnlinePlayers()) {
+                removeAttachment(player);
+            }
         }
         this.attachments.clear();
     }
@@ -88,49 +106,73 @@ public final class AttachmentService extends AbstractModule implements Permissio
     public void recalculate(@NotNull UUID uuid) {
         Player player = Bukkit.getPlayer(uuid);
         if (player != null) {
-            schedule(() -> applyNow(player));
+            scheduleApply(player);
         }
     }
 
     @Override
     public void recalculateAll() {
-        schedule(() -> {
-            for (Player player : Bukkit.getOnlinePlayers()) {
-                applyNow(player);
-            }
-        });
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            scheduleApply(player);
+        }
     }
 
-    private void schedule(Runnable action) {
-        if (this.recalculateDelayTicks <= 0) {
-            action.run();
-        } else {
-            Schedulers.sync().after(this.recalculateDelayTicks).run(action);
+    /**
+     * Applies a player's permissions on <em>their</em> region thread (required on Folia; the global
+     * thread may not touch entities), after the configured debounce. Safe to call from any thread.
+     */
+    private void scheduleApply(Player player) {
+        var builder = Schedulers.entity(player);
+        if (this.recalculateDelayTicks > 0) {
+            builder.after(this.recalculateDelayTicks);
         }
+        builder.run(() -> applyNow(player));
     }
-    
+
     private void applyNow(Player player) {
-        if (!this.applyAttachments) {
-            return;
-        }
         var user = this.manager.cachedUser(player.getUniqueId());
         if (user == null) {
             return; // still loading; the load callback will apply once ready
         }
-        removeAttachment(player);
 
-        Map<String, Boolean> resolved = this.manager.resolve(user, player.getWorld().getName());
-        Map<String, Boolean> effective = this.expandWildcards ? expand(resolved) : resolved;
+        if (this.applyAttachments) {
+            removeAttachment(player);
 
-        PermissionAttachment attachment = player.addAttachment(plugin());
-        for (Map.Entry<String, Boolean> entry : effective.entrySet()) {
-            if (entry.getKey().equals("*")) {
-                continue; // the bare star is meaningless to a Bukkit attachment; it was expanded
+            Map<String, Boolean> resolved = this.manager.resolve(user, player.getWorld().getName());
+            Map<String, Boolean> effective = this.expandWildcards ? expand(resolved) : resolved;
+
+            PermissionAttachment attachment = player.addAttachment(plugin());
+            for (Map.Entry<String, Boolean> entry : effective.entrySet()) {
+                if (entry.getKey().equals("*")) {
+                    continue; // the bare star is meaningless to a Bukkit attachment; it was expanded
+                }
+                attachment.setPermission(entry.getKey(), entry.getValue());
             }
-            attachment.setPermission(entry.getKey(), entry.getValue());
+            this.attachments.put(player.getUniqueId(), attachment);
+            player.recalculatePermissions();
         }
-        this.attachments.put(player.getUniqueId(), attachment);
-        player.recalculatePermissions();
+
+        // Post-apply seam. Runs on the player's region thread (Folia-safe for player mutation such
+        // as tab name) after permissions have been recalculated. Fires on join and on every rank
+        // change. Hooks must not throw across each other.
+        for (Consumer<Player> hook : this.applyHooks) {
+            try {
+                hook.accept(player);
+            } catch (Exception e) {
+                logger().error("Post-apply hook failed for {}", player.getName(), e);
+            }
+        }
+    }
+
+    /**
+     * Registers a callback invoked at the end of {@link #applyNow(Player)} — on the player's region
+     * thread, after their permissions are recalculated — on join and on every rank change. Used by
+     * the display module to refresh the tab list name without polling. Thread-safe.
+     *
+     * @param hook the action to run with the freshly-applied player
+     */
+    public void onApply(@NotNull Consumer<Player> hook) {
+        this.applyHooks.add(hook);
     }
 
     private void removeAttachment(Player player) {

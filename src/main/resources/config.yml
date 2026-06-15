@@ -1,13 +1,27 @@
 # ============================================================================
 #  EuryalusPex — permissions engine configuration
 # ----------------------------------------------------------------------------
-#  Data lives in MySQL / MariaDB. Fill in the connection details below; the
-#  plugin creates its own tables on first start. If it cannot connect it logs a
-#  clear error and keeps serving whatever it last cached (it never silently
-#  drops a player's permissions).
+#  EuryalusPex is file-first, exactly like PermissionsEx: out of the box it
+#  stores everything in YAML under this plugin's folder, so no database is
+#  required. MySQL/MariaDB is optional — switch to it only if you run a network
+#  that needs a shared store. Either way, if the backend can't be initialised
+#  the plugin logs a clear error and keeps serving what it last cached; it never
+#  silently drops a player's permissions.
+#
+#  Migrating from PermissionsEx? Drop your old permissions.yml in this folder
+#  (or leave it in plugins/PermissionsEx/) and run /pex import.
 # ============================================================================
 
 storage:
+  # Where data lives: "yaml" (default — flat files, no database) or "mysql".
+  type: yaml
+
+  # ---- YAML backend ---------------------------------------------------------
+  # Groups are written to groups/<name>.yml and users to users/<uuid>.yml.
+  # Each save is atomic (temp file + rename), so a crash can't corrupt data.
+  # There are no options to set here.
+
+  # ---- MySQL / MariaDB backend (only used when type: mysql) -----------------
   host: localhost
   port: 3306
   database: euryalus
@@ -37,3 +51,16 @@ options:
   # Debounce: recalculate a player this many ticks after a relevant edit.
   # 0 = immediately. Avoids thrashing when several edits land at once.
   recalculate-delay-ticks: 1
+  # F3 — how often (in ticks) to sweep online players for expired temporary rank grants and unwind
+  # them. 20 ticks (~1s) is tight enough that a grant expires close to on time, cheap enough to run
+  # forever (it allocates nothing when nothing is expiring). Clamped to a floor of 1 tick.
+  grant-sweep-interval-ticks: 20
+  # F5 — Hypixel-style chat: render chat as "<rank prefix> <name>: <message>",
+  # colouring the name with the rank colour. The player's message is appended
+  # verbatim and is NEVER run through a colour/markup parser, so it can't be used
+  # to inject colours, formatting or click/hover events. Default-rank players show
+  # just their name. Turn off to leave chat untouched.
+  format-chat: true
+  # F6 — tab list: show each player's rank-prefixed, coloured name in the tab list.
+  # Refreshes on join and on every rank change. Turn off to leave tab names vanilla.
+  format-tab: true

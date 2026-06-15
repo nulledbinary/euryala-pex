@@ -2,8 +2,11 @@ name: EuryalusPex
 version: '${version}'
 main: gg.euryalus.pex.EuryalusPex
 api-version: '${apiVersion}'
-description: A Euryalus-native permissions engine — groups, multi-parent inheritance, weighted meta, per-world contexts, temporary nodes and a MySQL backend. Built on the Euryalus core.
-author: Euryalus
+# Per-player permission application runs on each player's region thread (see AttachmentService).
+folia-supported: true
+description: A Euryalus-native permissions engine — groups, multi-parent inheritance, weighted meta, per-world contexts, temporary nodes, a file-first (YAML) store with an optional MySQL backend, and a PermissionsEx importer. Built on the Euryalus core.
+author: nulledbinary
+website: https://athenyx.net
 # EuryalusPex depends only on the core: the connection pool and the JDBC driver both
 # live in Euryalus, so there is no `libraries:` block here.
 depend: [Euryalus]
