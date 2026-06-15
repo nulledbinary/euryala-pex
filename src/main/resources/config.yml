@@ -64,3 +64,27 @@ options:
   # F6 — tab list: show each player's rank-prefixed, coloured name in the tab list.
   # Refreshes on join and on every rank change. Turn off to leave tab names vanilla.
   format-tab: true
+
+# F4 — the /prefix identity editor (prefix/suffix + permission picker). These keys are read once at
+# enable (a restart applies changes, like the attachment options above).
+prefix-editor:
+  # Decorative filler pane for the /prefix GUIs (any item material). Matches the /grant visual style.
+  filler: GRAY_STAINED_GLASS_PANE
+
+  # Permission nodes that can NEVER be granted/revoked through the picker, regardless of who is using
+  # it — so this tool only ever hands out feature/cosmetic perks, never admin power. Supports exact
+  # nodes and "base.*" rules. The escalation-critical denials (euryaluspex.*, op/deop) are ALWAYS in
+  # force in code and cannot be removed by editing this list; entries here only ADD to them.
+  protected-nodes:
+    - "bukkit.*"
+    - "minecraft.command.*"
+    - "euryalus.command.services"
+
+  # Plain-language descriptions shown in the picker, overriding (or supplementing) whatever a plugin
+  # registered for the node via plugin.yml. Nest by node; dotted keys are read back correctly.
+  # Example:
+  # node-descriptions:
+  #   euryalus:
+  #     fly: "Lets the player toggle flight with /fly."
+  #     speed: "Lets the player change flight speed with /speed."
+  node-descriptions: {}

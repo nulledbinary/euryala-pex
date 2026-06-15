@@ -75,6 +75,9 @@ public final class PexCommands {
                 .subcommand(CommandSpec.create("import")
                         .description("Import a PermissionsEx permissions.yml: /pex import [file]")
                         .permission(PERMISSION)
+                        // Only one optional [file] arg; suggest the conventional name the resolver
+                        // looks for by default. The handler falls back to auto-discovery when omitted.
+                        .completer((sender, args) -> args.length <= 1 ? List.of("permissions.yml") : List.of())
                         .handler(c -> importPex(plugin, c))
                         .build())
                 .build());
@@ -451,12 +454,7 @@ public final class PexCommands {
         }
         String action = args[1].toLowerCase(Locale.ROOT);
         return switch (action) {
-            case "permission", "perm" -> {
-                if (n == 3) {
-                    yield List.of("set", "unset");
-                }
-                yield (n == 5 && args[2].equalsIgnoreCase("set")) ? List.of("true", "false") : List.of();
-            }
+            case "permission", "perm" -> completePermissionArgs(args);
             case "parent" -> {
                 if (n == 3) {
                     yield List.of("add", "remove");
@@ -484,15 +482,42 @@ public final class PexCommands {
                 }
                 yield n == 4 ? groupNames(plugin) : List.of();
             }
-            case "permission", "perm" -> {
-                if (n == 3) {
-                    yield List.of("set", "unset");
-                }
-                yield (n == 5 && args[2].equalsIgnoreCase("set")) ? List.of("true", "false") : List.of();
-            }
+            case "permission", "perm" -> completePermissionArgs(args);
             case "prefix", "suffix" -> n == 3 ? List.of("clear") : List.of();
             default -> List.of();
         };
+    }
+
+    /**
+     * Completion for the shared {@code permission <set|unset> <node> [value] [world]} tail used by
+     * both {@code group} and {@code user}. Token layout (1-based action at index 1): index 2 =
+     * set/unset, index 3 = the node, index 4 = value (set only).
+     *
+     * <p>Permission nodes are free-form strings — any plugin may check a node it never formally
+     * registers — so this can never be an exhaustive list. We suggest the server's
+     * <em>registered</em> permissions as a best-effort convenience (the same population the F4
+     * prefix-editor's node picker draws from); the handler still accepts and validates whatever is
+     * typed, so an unregistered node is not blocked.</p>
+     */
+    private static List<String> completePermissionArgs(String[] args) {
+        int n = args.length;
+        if (n == 3) {
+            return List.of("set", "unset");
+        }
+        if (n == 4) {
+            return registeredPermissionNodes();
+        }
+        // value slot only applies to `set`; `unset`'s 5th token is an optional world we don't enumerate.
+        return (n == 5 && args[2].equalsIgnoreCase("set")) ? List.of("true", "false") : List.of();
+    }
+
+    private static List<String> registeredPermissionNodes() {
+        List<String> nodes = new ArrayList<>();
+        for (org.bukkit.permissions.Permission perm : Bukkit.getPluginManager().getPermissions()) {
+            nodes.add(perm.getName());
+        }
+        nodes.sort(String::compareTo);
+        return nodes;
     }
 
     private static List<String> groupNames(EuryalusPex plugin) {

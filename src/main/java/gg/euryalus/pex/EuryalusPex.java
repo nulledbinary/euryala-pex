@@ -5,6 +5,7 @@ import gg.euryalus.pex.api.PermissionService;
 import gg.euryalus.pex.api.PexPermissionService;
 import gg.euryalus.pex.command.GrantCommand;
 import gg.euryalus.pex.command.PexCommands;
+import gg.euryalus.pex.command.PrefixCommand;
 import gg.euryalus.pex.display.ChatFormatter;
 import gg.euryalus.pex.display.DisplayNames;
 import gg.euryalus.pex.display.TabListUpdater;
@@ -68,6 +69,7 @@ public final class EuryalusPex extends EuryalusPlugin {
         services().register(PermissionService.class, new PexPermissionService(this.manager));
         PexCommands.register(this);
         GrantCommand.register(this); // F3 — the /grant rank-grant GUI entry point
+        PrefixCommand.register(this, this.config); // F4 — the /prefix identity editor (prefix/suffix + permission picker)
 
         // F5/F6 — chat and tab-list formatting, both driven by the F2 rank data (prefix/suffix).
         // One shared DisplayNames builds the component so chat and tab never drift.
